@@ -1,0 +1,267 @@
+//! Online authorisation against pay-server (`POST /authorisations`): the ARQC and its inputs go to the issuer, whose
+//! Authorisation Response Code (8A) and Issuer Authentication Data (91) come back into the transaction.
+
+use emvpt::{EmvConnection, EmvError};
+use log::info;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// Tags pay-server recomputes a Visa CVN 18 ARQC from, plus the ARQC (9F26) itself
+const ARQC_TAGS: [&str; 12] = [
+    "9F02", "9F03", "9F1A", "95", "5F2A", "9A", "9C", "9F37", "82", "9F36", "9F10", "9F26",
+];
+
+/// Tap check sent to pay-server, hex is uppercase
+#[derive(Serialize, Debug, PartialEq)]
+pub struct AuthorisationRequest {
+    pub pan: String,
+    pub psn: String,
+    pub tags: BTreeMap<String, String>,
+}
+
+/// pay-server's decision, ARPC and CSU only on approval
+#[derive(Deserialize, Debug, PartialEq)]
+pub struct AuthorisationResponse {
+    pub approved: bool,
+    pub arc: String,
+    pub arpc: Option<String>,
+    pub csu: Option<String>,
+}
+
+/// Builds the tap check from the card and terminal data of the transaction, after the ARQC
+pub fn authorisation_request(connection: &EmvConnection) -> Result<AuthorisationRequest, String> {
+    let tag_hex = |tag: &str| {
+        connection
+            .get_tag_value(tag)
+            .map(hex::encode_upper)
+            .ok_or(format!("Tag {} is missing for the online authorisation", tag))
+    };
+    let tags = ARQC_TAGS
+        .iter()
+        .map(|tag| Ok((tag.to_string(), tag_hex(tag)?)))
+        .collect::<Result<BTreeMap<String, String>, String>>()?;
+    Ok(AuthorisationRequest {
+        // An odd length PAN is padded with 'F' (EMV Book 3, 4.3 compressed numeric)
+        pan: tag_hex("5A")?.trim_end_matches('F').to_string(),
+        psn: tag_hex("5F34")?,
+        tags,
+    })
+}
+
+/// Feeds the decision into the transaction: 8A from the ARC, and 91 (ARPC || CSU) for EXTERNAL AUTHENTICATE when approved
+pub fn apply_authorisation(
+    connection: &mut EmvConnection,
+    response: &AuthorisationResponse,
+) -> Result<(), String> {
+    let decode = |name: &str, value: &str| {
+        hex::decode(value).map_err(|err| format!("Invalid {} {:?}: {}", name, value, err))
+    };
+    connection.process_tag_as_tlv("8A", decode("ARC", &response.arc)?);
+    if let (Some(arpc), Some(csu)) = (&response.arpc, &response.csu) {
+        // CVN 18 Method 2 Issuer Authentication Data, EMV Book 2, 8.2.2
+        connection.process_tag_as_tlv("91", decode("ARPC || CSU", &format!("{}{}", arpc, csu))?);
+    }
+    Ok(())
+}
+
+/// Posts the tap check to pay-server's `POST /authorisations` at `url`, any non-2xx status is an error
+pub fn request_authorisation(
+    url: &str,
+    request: &AuthorisationRequest,
+) -> Result<AuthorisationResponse, String> {
+    ureq::post(url)
+        .send_json(request)
+        .and_then(|mut response| response.body_mut().read_json::<AuthorisationResponse>())
+        .map_err(|err| format!("Online authorisation at {} failed: {}", url, err))
+}
+
+/// Online authorisation of the card's ARQC by pay-server at `url`, then issuer authentication on the contact interface
+pub fn authorise_online(connection: &mut EmvConnection, url: &str) -> Result<(), EmvError> {
+    // Without approved ARCs emvpt ignores 8A and falls back to its simulated decision, so refuse to run like that
+    if connection
+        .settings
+        .terminal
+        .online_approved_authorisation_response_codes
+        .is_none()
+    {
+        return Err(EmvError::Callback(
+            "Online authorisation needs terminal.online_approved_authorisation_response_codes, e.g. ['00'], in the settings"
+                .to_string(),
+        ));
+    }
+    let request = authorisation_request(connection).map_err(EmvError::Callback)?;
+    let response = request_authorisation(url, &request).map_err(EmvError::Callback)?;
+    info!("Online authorisation: {:?}", response);
+    apply_authorisation(connection, &response).map_err(EmvError::Callback)?;
+    // Reason: a contactless card has left the field after its ARQC (Book C-3 qVSDC), only a contact card can take the ARPC
+    if !connection.contactless {
+        connection.handle_issuer_authentication_data()?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    const SETTINGS_FILE: &str = "../emvpt/src/config/settings.yaml";
+
+    /// Contact GENERATE AC of the emv-card-simulator card, the same data as pay-server's CONTACT_REQUEST fixture
+    const CONTACT_TAGS: [(&str, &str); 12] = [
+        ("9F02", "000000001000"),
+        ("9F03", "000000000000"),
+        ("9F1A", "0840"),
+        ("95", "0000000000"),
+        ("5F2A", "0840"),
+        ("9A", "261207"),
+        ("9C", "00"),
+        ("9F37", "12345678"),
+        ("82", "3C00"),
+        ("9F36", "00F1"),
+        ("9F10", "06011203A4A002"),
+        ("9F26", "D01C6A8AB4621B46"),
+    ];
+
+    fn connection_after_arqc() -> EmvConnection {
+        let mut connection = EmvConnection::new(SETTINGS_FILE).unwrap();
+        connection.add_tag("5A", hex::decode("4761739001010010").unwrap());
+        connection.add_tag("5F34", hex::decode("01").unwrap());
+        for (tag, value) in CONTACT_TAGS {
+            connection.add_tag(tag, hex::decode(value).unwrap());
+        }
+        connection
+    }
+
+    #[test]
+    fn authorisation_request_carries_card_identity_and_arqc_tags() {
+        // Arrange
+        let connection = connection_after_arqc();
+        let expected = AuthorisationRequest {
+            pan: "4761739001010010".to_string(),
+            psn: "01".to_string(),
+            tags: CONTACT_TAGS
+                .iter()
+                .map(|(tag, value)| (tag.to_string(), value.to_string()))
+                .collect(),
+        };
+
+        // Act
+        let actual = authorisation_request(&connection).unwrap();
+
+        // Assert
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn apply_authorisation_sets_arc_and_issuer_authentication_data_on_approval() {
+        // Arrange
+        let mut connection = connection_after_arqc();
+        let response = AuthorisationResponse {
+            approved: true,
+            arc: "3030".to_string(),
+            arpc: Some("FBF8F182".to_string()),
+            csu: Some("00000000".to_string()),
+        };
+        let expected = (Some(b"00".to_vec()), Some(hex::decode("FBF8F18200000000").unwrap()));
+
+        // Act
+        apply_authorisation(&mut connection, &response).unwrap();
+
+        // Assert
+        let actual = (connection.get_tag_value("8A").cloned(), connection.get_tag_value("91").cloned());
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn apply_authorisation_sets_only_arc_on_decline() {
+        // Arrange
+        let mut connection = connection_after_arqc();
+        let response = AuthorisationResponse {
+            approved: false,
+            arc: "3035".to_string(),
+            arpc: None,
+            csu: None,
+        };
+        let expected = (Some(b"05".to_vec()), None);
+
+        // Act
+        apply_authorisation(&mut connection, &response).unwrap();
+
+        // Assert
+        let actual = (connection.get_tag_value("8A").cloned(), connection.get_tag_value("91").cloned());
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn request_authorisation_posts_json_and_reads_decision() {
+        // Arrange
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/authorisations", listener.local_addr().unwrap());
+        // One-shot HTTP server: hands back the request line and body, answers with a canned approval
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut request_line = String::new();
+            reader.read_line(&mut request_line).unwrap();
+            let mut content_length = 0;
+            loop {
+                let mut header = String::new();
+                reader.read_line(&mut header).unwrap();
+                if header == "\r\n" {
+                    break;
+                }
+                if let Some(value) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+                    content_length = value.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; content_length];
+            reader.read_exact(&mut body).unwrap();
+            let response = r#"{"approved":true,"arc":"3030","arpc":"FBF8F182","csu":"00000000"}"#;
+            write!(
+                reader.get_mut(),
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                response.len(),
+                response
+            )
+            .unwrap();
+            (request_line, String::from_utf8(body).unwrap())
+        });
+        let request = authorisation_request(&connection_after_arqc()).unwrap();
+        let expected_response = AuthorisationResponse {
+            approved: true,
+            arc: "3030".to_string(),
+            arpc: Some("FBF8F182".to_string()),
+            csu: Some("00000000".to_string()),
+        };
+        let expected = (
+            expected_response,
+            "POST /authorisations HTTP/1.1\r\n".to_string(),
+            serde_json::to_value(&request).unwrap(),
+        );
+
+        // Act
+        let response = request_authorisation(&url, &request).unwrap();
+
+        // Assert
+        let (request_line, body) = server.join().unwrap();
+        // Reason: compare parsed JSON, ureq's serialisation whitespace isn't part of the contract
+        let actual = (response, request_line, serde_json::from_str::<serde_json::Value>(&body).unwrap());
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn authorise_online_refuses_settings_without_approved_arcs() {
+        // Arrange
+        let mut connection = connection_after_arqc();
+        connection.settings.terminal.online_approved_authorisation_response_codes = None;
+
+        // Act
+        let actual = authorise_online(&mut connection, "http://127.0.0.1:9/authorisations");
+
+        // Assert
+        assert!(matches!(actual, Err(EmvError::Callback(msg)) if msg.contains("online_approved_authorisation_response_codes")));
+    }
+}

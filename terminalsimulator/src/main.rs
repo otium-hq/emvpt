@@ -1,3 +1,5 @@
+mod authorisation;
+
 use clap::{Parser, ValueEnum};
 use hex;
 use log::{debug, info, log, warn, Level, LevelFilter};
@@ -334,6 +336,10 @@ struct Args {
     /// Write logs to a file instead of stdout
     #[arg(long = "log-file", value_name = "log file")]
     log_file: Option<PathBuf>,
+
+    /// pay-server POST /authorisations URL for the online authorisation of an ARQC, simulated without it
+    #[arg(long = "authorisation-url", value_name = "URL")]
+    authorisation_url: Option<String>,
 }
 
 fn init_logging(log_file: Option<&PathBuf>) -> Result<(), String> {
@@ -434,7 +440,12 @@ fn run() -> Result<Option<String>, String> {
     connection.contactless = smart_card_connection.contactless;
     connection.interface = Some(Box::new(smart_card_connection));
 
-    let outcome = purchase(&mut connection, purchase_amount, stop_after_read)
+    let outcome = purchase(
+        &mut connection,
+        purchase_amount,
+        stop_after_read,
+        args.authorisation_url.as_deref(),
+    )
         .map_err(|err| format!("Transaction terminated: {}", err))?;
 
     match outcome {
@@ -446,11 +457,11 @@ fn run() -> Result<Option<String>, String> {
         }) => match decision {
             CryptogramType::TransactionCertificate => report_outcome(
                 Level::Info,
-                "Purchase approved by the simulated online authorisation! Application cryptogram: ARQC (Authorisation Request Cryptogram)",
+                "Purchase approved by the online authorisation! Application cryptogram: ARQC (Authorisation Request Cryptogram)",
             ),
             _ => report_outcome(
                 Level::Warn,
-                "Purchase declined by the simulated online authorisation! Application cryptogram: ARQC (Authorisation Request Cryptogram)",
+                "Purchase declined by the online authorisation! Application cryptogram: ARQC (Authorisation Request Cryptogram)",
             ),
         },
         Some(PurchaseOutcome {
@@ -496,6 +507,7 @@ fn purchase(
     connection: &mut EmvConnection,
     purchase_amount: u64,
     stop_after_read: bool,
+    authorisation_url: Option<&str>,
 ) -> Result<Option<PurchaseOutcome>, EmvError> {
     let application = connection.select_payment_application()?;
 
@@ -526,6 +538,11 @@ fn purchase(
     connection.handle_terminal_action_analysis()?;
 
     let card_cryptogram_type = connection.handle_1st_generate_ac()?;
+    if let (CryptogramType::AuthorisationRequestCryptogram, Some(url)) =
+        (card_cryptogram_type, authorisation_url)
+    {
+        authorisation::authorise_online(connection, url)?;
+    }
     let outcome = match card_cryptogram_type {
         CryptogramType::AuthorisationRequestCryptogram if connection.contactless => {
             PurchaseOutcome {
