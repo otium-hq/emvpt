@@ -34,7 +34,10 @@ pub fn authorisation_request(connection: &EmvConnection) -> Result<Authorisation
         connection
             .get_tag_value(tag)
             .map(hex::encode_upper)
-            .ok_or(format!("Tag {} is missing for the online authorisation", tag))
+            .ok_or(format!(
+                "Tag {} is missing for the online authorisation",
+                tag
+            ))
     };
     let tags = ARQC_TAGS
         .iter()
@@ -165,13 +168,19 @@ mod tests {
             arpc: Some("FBF8F182".to_string()),
             csu: Some("00000000".to_string()),
         };
-        let expected = (Some(b"00".to_vec()), Some(hex::decode("FBF8F18200000000").unwrap()));
+        let expected = (
+            Some(b"00".to_vec()),
+            Some(hex::decode("FBF8F18200000000").unwrap()),
+        );
 
         // Act
         apply_authorisation(&mut connection, &response).unwrap();
 
         // Assert
-        let actual = (connection.get_tag_value("8A").cloned(), connection.get_tag_value("91").cloned());
+        let actual = (
+            connection.get_tag_value("8A").cloned(),
+            connection.get_tag_value("91").cloned(),
+        );
         assert_eq!(actual, expected);
     }
 
@@ -191,7 +200,10 @@ mod tests {
         apply_authorisation(&mut connection, &response).unwrap();
 
         // Assert
-        let actual = (connection.get_tag_value("8A").cloned(), connection.get_tag_value("91").cloned());
+        let actual = (
+            connection.get_tag_value("8A").cloned(),
+            connection.get_tag_value("91").cloned(),
+        );
         assert_eq!(actual, expected);
     }
 
@@ -248,7 +260,11 @@ mod tests {
         // Assert
         let (request_line, body) = server.join().unwrap();
         // Reason: compare parsed JSON, ureq's serialisation whitespace isn't part of the contract
-        let actual = (response, request_line, serde_json::from_str::<serde_json::Value>(&body).unwrap());
+        let actual = (
+            response,
+            request_line,
+            serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+        );
         assert_eq!(actual, expected);
     }
 
@@ -256,12 +272,38 @@ mod tests {
     fn authorise_online_refuses_settings_without_approved_arcs() {
         // Arrange
         let mut connection = connection_after_arqc();
-        connection.settings.terminal.online_approved_authorisation_response_codes = None;
+        connection
+            .settings
+            .terminal
+            .online_approved_authorisation_response_codes = None;
 
         // Act
         let actual = authorise_online(&mut connection, "http://127.0.0.1:9/authorisations");
 
         // Assert
-        assert!(matches!(actual, Err(EmvError::Callback(msg)) if msg.contains("online_approved_authorisation_response_codes")));
+        assert!(
+            matches!(actual, Err(EmvError::Callback(msg)) if msg.contains("online_approved_authorisation_response_codes"))
+        );
+    }
+
+    #[test]
+    fn pay_server_settings_send_every_tap_online_without_oda() {
+        // Arrange
+        let expected = (Some(vec!["00".to_string()]), true, false);
+
+        // Act
+        let connection = EmvConnection::new("config/settings_pay_server.yaml").unwrap();
+
+        // Assert
+        let terminal = &connection.settings.terminal;
+        let ttq = &terminal.terminal_transaction_qualifiers;
+        let actual = (
+            terminal
+                .online_approved_authorisation_response_codes
+                .clone(),
+            ttq.online_cryptogram_required,
+            ttq.offline_data_authentication_for_online_authorizations_supported,
+        );
+        assert_eq!(actual, expected);
     }
 }

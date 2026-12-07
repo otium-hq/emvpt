@@ -446,7 +446,7 @@ fn run() -> Result<Option<String>, String> {
         stop_after_read,
         args.authorisation_url.as_deref(),
     )
-        .map_err(|err| format!("Transaction terminated: {}", err))?;
+    .map_err(|err| format!("Transaction terminated: {}", err))?;
 
     match outcome {
         // The ARQC of a contactless card is the Online Request outcome, without an authorisation host the online authorisation
