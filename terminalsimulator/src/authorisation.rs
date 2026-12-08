@@ -67,19 +67,31 @@ pub fn apply_authorisation(
     Ok(())
 }
 
-/// Posts the tap check to pay-server's `POST /authorisations` at `url`, any non-2xx status is an error
+/// Where and as whom the register asks pay-server for decisions
+pub struct OnlineAuthorisation {
+    /// pay-server's `POST /authorisations` URL
+    pub url: String,
+    /// PAY_REGISTER_TOKEN, sent as the bearer token
+    pub register_token: String,
+}
+
+/// Posts the tap check to pay-server's `POST /authorisations`, any non-2xx status (401 included) is an error
 pub fn request_authorisation(
-    url: &str,
+    online: &OnlineAuthorisation,
     request: &AuthorisationRequest,
 ) -> Result<AuthorisationResponse, String> {
-    ureq::post(url)
+    ureq::post(&online.url)
+        .header("Authorization", format!("Bearer {}", online.register_token))
         .send_json(request)
         .and_then(|mut response| response.body_mut().read_json::<AuthorisationResponse>())
-        .map_err(|err| format!("Online authorisation at {} failed: {}", url, err))
+        .map_err(|err| format!("Online authorisation at {} failed: {}", online.url, err))
 }
 
 /// Online authorisation of the card's ARQC by pay-server at `url`, then issuer authentication on the contact interface
-pub fn authorise_online(connection: &mut EmvConnection, url: &str) -> Result<(), EmvError> {
+pub fn authorise_online(
+    connection: &mut EmvConnection,
+    online: &OnlineAuthorisation,
+) -> Result<(), EmvError> {
     // Without approved ARCs emvpt ignores 8A and falls back to its simulated decision, so refuse to run like that
     if connection
         .settings
@@ -93,7 +105,7 @@ pub fn authorise_online(connection: &mut EmvConnection, url: &str) -> Result<(),
         ));
     }
     let request = authorisation_request(connection).map_err(EmvError::Callback)?;
-    let response = request_authorisation(url, &request).map_err(EmvError::Callback)?;
+    let response = request_authorisation(online, &request).map_err(EmvError::Callback)?;
     info!("Online authorisation: {:?}", response);
     apply_authorisation(connection, &response).map_err(EmvError::Callback)?;
     // Reason: a contactless card has left the field after its ARQC (Book C-3 qVSDC), only a contact card can take the ARPC
@@ -219,6 +231,7 @@ mod tests {
             let mut request_line = String::new();
             reader.read_line(&mut request_line).unwrap();
             let mut content_length = 0;
+            let mut authorization = String::new();
             loop {
                 let mut header = String::new();
                 reader.read_line(&mut header).unwrap();
@@ -227,6 +240,9 @@ mod tests {
                 }
                 if let Some(value) = header.to_ascii_lowercase().strip_prefix("content-length:") {
                     content_length = value.trim().parse().unwrap();
+                }
+                if let Some(value) = header.strip_prefix("authorization:") {
+                    authorization = value.trim().to_string();
                 }
             }
             let mut body = vec![0; content_length];
@@ -239,7 +255,11 @@ mod tests {
                 response
             )
             .unwrap();
-            (request_line, String::from_utf8(body).unwrap())
+            (
+                request_line,
+                authorization,
+                String::from_utf8(body).unwrap(),
+            )
         });
         let request = authorisation_request(&connection_after_arqc()).unwrap();
         let expected_response = AuthorisationResponse {
@@ -251,18 +271,24 @@ mod tests {
         let expected = (
             expected_response,
             "POST /authorisations HTTP/1.1\r\n".to_string(),
+            "Bearer test-register-token".to_string(),
             serde_json::to_value(&request).unwrap(),
         );
+        let online = OnlineAuthorisation {
+            url,
+            register_token: "test-register-token".to_string(),
+        };
 
         // Act
-        let response = request_authorisation(&url, &request).unwrap();
+        let response = request_authorisation(&online, &request).unwrap();
 
         // Assert
-        let (request_line, body) = server.join().unwrap();
+        let (request_line, authorization, body) = server.join().unwrap();
         // Reason: compare parsed JSON, ureq's serialisation whitespace isn't part of the contract
         let actual = (
             response,
             request_line,
+            authorization,
             serde_json::from_str::<serde_json::Value>(&body).unwrap(),
         );
         assert_eq!(actual, expected);
@@ -276,9 +302,13 @@ mod tests {
             .settings
             .terminal
             .online_approved_authorisation_response_codes = None;
+        let online = OnlineAuthorisation {
+            url: "http://127.0.0.1:9/authorisations".to_string(),
+            register_token: "test-register-token".to_string(),
+        };
 
         // Act
-        let actual = authorise_online(&mut connection, "http://127.0.0.1:9/authorisations");
+        let actual = authorise_online(&mut connection, &online);
 
         // Assert
         assert!(

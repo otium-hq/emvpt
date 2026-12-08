@@ -382,6 +382,15 @@ fn run() -> Result<Option<String>, String> {
     let stop_after_read = args.stop_after_read;
     let print_tags = args.print_tags;
     let print_tlv = args.print_tlv;
+    // Reason: the register token is a secret, so it comes from the environment, never the command line
+    let online_authorisation = match &args.authorisation_url {
+        Some(url) => Some(authorisation::OnlineAuthorisation {
+            url: url.clone(),
+            register_token: std::env::var("PAY_REGISTER_TOKEN")
+                .map_err(|_| "--authorisation-url needs PAY_REGISTER_TOKEN in the environment")?,
+        }),
+        None => None,
+    };
 
     let mut connection =
         EmvConnection::new(&args.settings.to_string_lossy()).map_err(|err| err.to_string())?;
@@ -444,7 +453,7 @@ fn run() -> Result<Option<String>, String> {
         &mut connection,
         purchase_amount,
         stop_after_read,
-        args.authorisation_url.as_deref(),
+        online_authorisation.as_ref(),
     )
     .map_err(|err| format!("Transaction terminated: {}", err))?;
 
@@ -507,7 +516,7 @@ fn purchase(
     connection: &mut EmvConnection,
     purchase_amount: u64,
     stop_after_read: bool,
-    authorisation_url: Option<&str>,
+    online_authorisation: Option<&authorisation::OnlineAuthorisation>,
 ) -> Result<Option<PurchaseOutcome>, EmvError> {
     let application = connection.select_payment_application()?;
 
@@ -538,10 +547,10 @@ fn purchase(
     connection.handle_terminal_action_analysis()?;
 
     let card_cryptogram_type = connection.handle_1st_generate_ac()?;
-    if let (CryptogramType::AuthorisationRequestCryptogram, Some(url)) =
-        (card_cryptogram_type, authorisation_url)
+    if let (CryptogramType::AuthorisationRequestCryptogram, Some(online)) =
+        (card_cryptogram_type, online_authorisation)
     {
-        authorisation::authorise_online(connection, url)?;
+        authorisation::authorise_online(connection, online)?;
     }
     let outcome = match card_cryptogram_type {
         CryptogramType::AuthorisationRequestCryptogram if connection.contactless => {
