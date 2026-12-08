@@ -1,11 +1,12 @@
 mod authorisation;
+mod sent_dol;
 
 use clap::{Parser, ValueEnum};
 use hex;
 use log::{debug, info, log, warn, Level, LevelFilter};
 use log4rs;
 use log4rs::append::file::FileAppender;
-use log4rs::config::{Appender, Config, Root};
+use log4rs::config::{Appender, Config, Logger, Root};
 use log4rs::encode::pattern::PatternEncoder;
 use pcsc::{Card, Context, Protocols, Scope, ShareMode, MAX_ATR_SIZE, MAX_BUFFER_SIZE};
 use regex::Regex;
@@ -42,6 +43,7 @@ fn print_prompt() -> Result<(), EmvError> {
         .map_err(|err| EmvError::Callback(err.to_string()))
 }
 
+#[derive(Debug)]
 pub enum ReaderError {
     ReaderConnectionFailed(String),
     ReaderNotFound,
@@ -357,6 +359,8 @@ fn init_logging(log_file: Option<&PathBuf>) -> Result<(), String> {
 
     let config = Config::builder()
         .appender(Appender::builder().build("file", Box::new(file_appender)))
+        // Reason: ureq_proto traces raw HTTP bytes, PAY_REGISTER_TOKEN included
+        .logger(Logger::builder().build("ureq_proto", LevelFilter::Debug))
         .build(Root::builder().appender("file").build(LevelFilter::Trace))
         .map_err(|err| err.to_string())?;
 
@@ -388,6 +392,7 @@ fn run() -> Result<Option<String>, String> {
             url: url.clone(),
             register_token: std::env::var("PAY_REGISTER_TOKEN")
                 .map_err(|_| "--authorisation-url needs PAY_REGISTER_TOKEN in the environment")?,
+            sent_dol: sent_dol::SentDolRecorder::default(),
         }),
         None => None,
     };
@@ -398,6 +403,9 @@ fn run() -> Result<Option<String>, String> {
     connection.settings.censor_sensitive_fields = censor_sensitive_fields;
     connection.pse_application_select_callback = Some(Box::new(pse_application_select));
     connection.pin_callback = Some(Box::new(pin_entry));
+    if let Some(online) = &online_authorisation {
+        connection.apdu_hook = Some(Box::new(online.sent_dol.clone()));
+    }
 
     if print_tlv.is_some() {
         let tlv_hex_data = print_tlv
@@ -430,7 +438,12 @@ fn run() -> Result<Option<String>, String> {
                                 ReaderError::CardNotFound => {
                                     thread::sleep(time::Duration::from_millis(250));
                                 }
-                                _ => return Err("Could not connect to the reader".to_string()),
+                                err => {
+                                    return Err(format!(
+                                        "Could not connect to the reader: {:?}",
+                                        err
+                                    ))
+                                }
                             },
                         }
                     }
@@ -438,7 +451,7 @@ fn run() -> Result<Option<String>, String> {
                     return Err("Card not found.".to_string());
                 }
             }
-            _ => return Err("Could not connect to the reader".to_string()),
+            err => return Err(format!("Could not connect to the reader: {:?}", err)),
         }
     }
 

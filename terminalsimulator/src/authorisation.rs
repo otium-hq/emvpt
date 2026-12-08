@@ -1,6 +1,7 @@
 //! Online authorisation against pay-server (`POST /authorisations`): the ARQC and its inputs go to the issuer, whose
 //! Authorisation Response Code (8A) and Issuer Authentication Data (91) come back into the transaction.
 
+use crate::sent_dol::{dol_values, SentDolData, SentDolRecorder};
 use emvpt::{EmvConnection, EmvError};
 use log::info;
 use serde::{Deserialize, Serialize};
@@ -28,8 +29,12 @@ pub struct AuthorisationResponse {
     pub csu: Option<String>,
 }
 
-/// Builds the tap check from the card and terminal data of the transaction, after the ARQC
-pub fn authorisation_request(connection: &EmvConnection) -> Result<AuthorisationRequest, String> {
+/// Builds the tap check from the card and terminal data of the transaction, after the ARQC. The terminal data objects come
+/// from `sent`, the DOL Related Data of the command the ARQC answered, as the card computed it over those bytes.
+pub fn authorisation_request(
+    connection: &EmvConnection,
+    sent: &SentDolData,
+) -> Result<AuthorisationRequest, String> {
     let tag_hex = |tag: &str| {
         connection
             .get_tag_value(tag)
@@ -39,10 +44,19 @@ pub fn authorisation_request(connection: &EmvConnection) -> Result<Authorisation
                 tag
             ))
     };
-    let tags = ARQC_TAGS
+    let mut tags = ARQC_TAGS
         .iter()
         .map(|tag| Ok((tag.to_string(), tag_hex(tag)?)))
         .collect::<Result<BTreeMap<String, String>, String>>()?;
+    let dol = connection.get_tag_value(sent.dol_tag).ok_or(format!(
+        "DOL {} of the ARQC's command is missing",
+        sent.dol_tag
+    ))?;
+    for (tag, value) in dol_values(dol, &sent.data)? {
+        if let Some(sent_value) = tags.get_mut(&tag) {
+            *sent_value = hex::encode_upper(value);
+        }
+    }
     Ok(AuthorisationRequest {
         // An odd length PAN is padded with 'F' (EMV Book 3, 4.3 compressed numeric)
         pan: tag_hex("5A")?.trim_end_matches('F').to_string(),
@@ -73,6 +87,8 @@ pub struct OnlineAuthorisation {
     pub url: String,
     /// PAY_REGISTER_TOKEN, sent as the bearer token
     pub register_token: String,
+    /// Installed as the connection's APDU hook, records what the ARQC was computed over
+    pub sent_dol: SentDolRecorder,
 }
 
 /// Posts the tap check to pay-server's `POST /authorisations`, any non-2xx status (401 included) is an error
@@ -104,7 +120,17 @@ pub fn authorise_online(
                 .to_string(),
         ));
     }
-    let request = authorisation_request(connection).map_err(EmvError::Callback)?;
+    let sent = online.sent_dol.last().ok_or_else(|| {
+        EmvError::Callback(
+            "No GET PROCESSING OPTIONS or GENERATE AC was recorded for the ARQC".to_string(),
+        )
+    })?;
+    let request = authorisation_request(connection, &sent).map_err(EmvError::Callback)?;
+    // Reason: logged as the exact JSON body so a run can be replayed against pay-server
+    info!(
+        "Online authorisation request: {}",
+        serde_json::to_string(&request).map_err(|err| EmvError::Callback(err.to_string()))?
+    );
     let response = request_authorisation(online, &request).map_err(EmvError::Callback)?;
     info!("Online authorisation: {:?}", response);
     apply_authorisation(connection, &response).map_err(EmvError::Callback)?;
@@ -140,8 +166,26 @@ mod tests {
         ("9F26", "D01C6A8AB4621B46"),
     ];
 
+    /// CDOL1 of the emv-card-simulator card, the terminal data objects of CONTACT_TAGS
+    const CDOL1: &str = "9F02069F03069F1A0295055F2A029A039C019F3704";
+
+    /// The CDOL1 Related Data the contact GENERATE AC sent, the values of CONTACT_TAGS' terminal data objects
+    fn contact_sent_dol() -> SentDolData {
+        SentDolData {
+            dol_tag: "8C",
+            data: hex::decode(
+                CONTACT_TAGS[..8]
+                    .iter()
+                    .map(|(_, value)| *value)
+                    .collect::<String>(),
+            )
+            .unwrap(),
+        }
+    }
+
     fn connection_after_arqc() -> EmvConnection {
         let mut connection = EmvConnection::new(SETTINGS_FILE).unwrap();
+        connection.add_tag("8C", hex::decode(CDOL1).unwrap());
         connection.add_tag("5A", hex::decode("4761739001010010").unwrap());
         connection.add_tag("5F34", hex::decode("01").unwrap());
         for (tag, value) in CONTACT_TAGS {
@@ -164,10 +208,25 @@ mod tests {
         };
 
         // Act
-        let actual = authorisation_request(&connection).unwrap();
+        let actual = authorisation_request(&connection, &contact_sent_dol()).unwrap();
 
         // Assert
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn authorisation_request_takes_terminal_data_as_sent_to_the_card() {
+        // Arrange
+        let mut connection = connection_after_arqc();
+        // Reason: the kernel sets TVR bits after the card computed its ARQC over the zeros it was sent
+        connection.add_tag("95", hex::decode("8000000001").unwrap());
+        let expected = Some("0000000000".to_string());
+
+        // Act
+        let request = authorisation_request(&connection, &contact_sent_dol()).unwrap();
+
+        // Assert
+        assert_eq!(request.tags.get("95").cloned(), expected);
     }
 
     #[test]
@@ -261,7 +320,7 @@ mod tests {
                 String::from_utf8(body).unwrap(),
             )
         });
-        let request = authorisation_request(&connection_after_arqc()).unwrap();
+        let request = authorisation_request(&connection_after_arqc(), &contact_sent_dol()).unwrap();
         let expected_response = AuthorisationResponse {
             approved: true,
             arc: "3030".to_string(),
@@ -277,6 +336,7 @@ mod tests {
         let online = OnlineAuthorisation {
             url,
             register_token: "test-register-token".to_string(),
+            sent_dol: SentDolRecorder::default(),
         };
 
         // Act
@@ -305,6 +365,7 @@ mod tests {
         let online = OnlineAuthorisation {
             url: "http://127.0.0.1:9/authorisations".to_string(),
             register_token: "test-register-token".to_string(),
+            sent_dol: SentDolRecorder::default(),
         };
 
         // Act
