@@ -118,8 +118,9 @@ terminal:
     # PPSE selection only)
     contactless_list_of_aids: false
 default_tags:
-  '9F1A': '0246'
-  '5F2A': 0978
+  # USD terminal in the US: pay-server's cards are USD and decline any other currency (ARC 57)
+  '9F1A': '0840'
+  '5F2A': '0840'
   '9C': '00' # Transaction Type: purchase
   '9F35': '22' # Terminal Type: merchant, attended, offline with online capability
   '9F03': '000000000000' # Amount, Other: no cashback

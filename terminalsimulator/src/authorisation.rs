@@ -397,4 +397,21 @@ mod tests {
         );
         assert_eq!(actual, expected);
     }
+
+    #[test]
+    fn pay_server_settings_are_a_usd_terminal_in_the_us() {
+        // Arrange
+        let expected = (Some("0840"), Some("0840"));
+
+        // Act
+        let connection = EmvConnection::new("config/settings_pay_server.yaml").unwrap();
+
+        // Assert
+        let default_tags = &connection.settings.default_tags;
+        let actual = (
+            default_tags.get("9F1A").map(String::as_str),
+            default_tags.get("5F2A").map(String::as_str),
+        );
+        assert_eq!(actual, expected);
+    }
 }
