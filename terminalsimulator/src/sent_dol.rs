@@ -36,7 +36,7 @@ impl ApduHook for SentDolRecorder {
                 }
                 _ => None,
             },
-            // Reason: the online request follows the first GENERATE AC, so its data is taken as the CDOL1 Related Data
+            // the online request follows the first GENERATE AC, so its data is taken as the CDOL1 Related Data
             [0x80, 0xAE, _, _, lc, data @ ..] => {
                 data.get(..*lc as usize).map(|value| SentDolData {
                     dol_tag: "8C",
@@ -56,7 +56,7 @@ pub fn dol_values(dol: &[u8], data: &[u8]) -> Result<Vec<(String, Vec<u8>)>, Str
     let (mut dol, mut data) = (dol, data);
     let mut values = Vec::new();
     while let Some(first_byte) = dol.first() {
-        // Reason: a tag continues past a first byte with b5..b1 all set, and past each next byte with b8 set (EMV Book 3, Annex B1)
+        // a tag continues past a first byte with b5..b1 all set, and past each next byte with b8 set (EMV Book 3, Annex B1)
         let mut tag_length = 1;
         if first_byte & 0x1F == 0x1F {
             while dol.get(tag_length).ok_or("DOL ends inside a tag")? & 0x80 != 0 {

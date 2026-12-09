@@ -1,4 +1,5 @@
 mod authorisation;
+mod pay_server_settings;
 mod sent_dol;
 
 use clap::{Parser, ValueEnum};
@@ -339,7 +340,7 @@ struct Args {
     #[arg(long = "log-file", value_name = "log file")]
     log_file: Option<PathBuf>,
 
-    /// pay-server POST /authorisations URL for the online authorisation of an ARQC, simulated without it
+    /// Issuer host URL the ARQC is posted to for online authorisation (JSON, see README), simulated without it
     #[arg(long = "authorisation-url", value_name = "URL")]
     authorisation_url: Option<String>,
 }
@@ -359,7 +360,7 @@ fn init_logging(log_file: Option<&PathBuf>) -> Result<(), String> {
 
     let config = Config::builder()
         .appender(Appender::builder().build("file", Box::new(file_appender)))
-        // Reason: ureq_proto traces raw HTTP bytes, PAY_REGISTER_TOKEN included
+        // ureq_proto traces raw HTTP bytes, the bearer token included
         .logger(Logger::builder().build("ureq_proto", LevelFilter::Debug))
         .build(Root::builder().appender("file").build(LevelFilter::Trace))
         .map_err(|err| err.to_string())?;
@@ -386,12 +387,13 @@ fn run() -> Result<Option<String>, String> {
     let stop_after_read = args.stop_after_read;
     let print_tags = args.print_tags;
     let print_tlv = args.print_tlv;
-    // Reason: the register token is a secret, so it comes from the environment, never the command line
+    // The bearer token is a secret, so it comes from the environment, never the command line
     let online_authorisation = match &args.authorisation_url {
         Some(url) => Some(authorisation::OnlineAuthorisation {
             url: url.clone(),
-            register_token: std::env::var("PAY_REGISTER_TOKEN")
-                .map_err(|_| "--authorisation-url needs PAY_REGISTER_TOKEN in the environment")?,
+            bearer_token: std::env::var("AUTHORISATION_BEARER_TOKEN").map_err(|_| {
+                "--authorisation-url needs AUTHORISATION_BEARER_TOKEN in the environment"
+            })?,
             sent_dol: sent_dol::SentDolRecorder::default(),
         }),
         None => None,
@@ -470,6 +472,11 @@ fn run() -> Result<Option<String>, String> {
     )
     .map_err(|err| format!("Transaction terminated: {}", err))?;
 
+    let decided_by = if online_authorisation.is_some() {
+        "the online authorisation"
+    } else {
+        "the simulated online authorisation"
+    };
     match outcome {
         // The ARQC of a contactless card is the Online Request outcome, without an authorisation host the online authorisation
         // decision is simulated
@@ -479,11 +486,11 @@ fn run() -> Result<Option<String>, String> {
         }) => match decision {
             CryptogramType::TransactionCertificate => report_outcome(
                 Level::Info,
-                "Purchase approved by the online authorisation! Application cryptogram: ARQC (Authorisation Request Cryptogram)",
+                &format!("Purchase approved by {}! Application cryptogram: ARQC (Authorisation Request Cryptogram)", decided_by),
             ),
             _ => report_outcome(
                 Level::Warn,
-                "Purchase declined by the online authorisation! Application cryptogram: ARQC (Authorisation Request Cryptogram)",
+                &format!("Purchase declined by {}! Application cryptogram: ARQC (Authorisation Request Cryptogram)", decided_by),
             ),
         },
         Some(PurchaseOutcome {

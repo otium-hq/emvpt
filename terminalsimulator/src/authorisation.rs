@@ -1,4 +1,4 @@
-//! Online authorisation against pay-server (`POST /authorisations`): the ARQC and its inputs go to the issuer, whose
+//! Online authorisation by an issuer host over HTTP: the ARQC and its inputs go to the issuer, whose
 //! Authorisation Response Code (8A) and Issuer Authentication Data (91) come back into the transaction.
 
 use crate::sent_dol::{dol_values, SentDolData, SentDolRecorder};
@@ -7,12 +7,12 @@ use log::info;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// Tags pay-server recomputes a Visa CVN 18 ARQC from, plus the ARQC (9F26) itself
+/// Data objects a Visa CVN 10/18 ARQC is computed over, plus the ARQC (9F26) itself
 const ARQC_TAGS: [&str; 12] = [
     "9F02", "9F03", "9F1A", "95", "5F2A", "9A", "9C", "9F37", "82", "9F36", "9F10", "9F26",
 ];
 
-/// Tap check sent to pay-server, hex is uppercase
+/// Authorisation request sent to the issuer host, hex is uppercase
 #[derive(Serialize, Debug, PartialEq)]
 pub struct AuthorisationRequest {
     pub pan: String,
@@ -20,7 +20,7 @@ pub struct AuthorisationRequest {
     pub tags: BTreeMap<String, String>,
 }
 
-/// pay-server's decision, ARPC and CSU only on approval
+/// The issuer host's decision, ARPC and CSU only on approval
 #[derive(Deserialize, Debug, PartialEq)]
 pub struct AuthorisationResponse {
     pub approved: bool,
@@ -29,7 +29,7 @@ pub struct AuthorisationResponse {
     pub csu: Option<String>,
 }
 
-/// Builds the tap check from the card and terminal data of the transaction, after the ARQC. The terminal data objects come
+/// Builds the authorisation request from the card and terminal data of the transaction, after the ARQC. The terminal data objects come
 /// from `sent`, the DOL Related Data of the command the ARQC answered, as the card computed it over those bytes.
 pub fn authorisation_request(
     connection: &EmvConnection,
@@ -81,29 +81,29 @@ pub fn apply_authorisation(
     Ok(())
 }
 
-/// Where and as whom the register asks pay-server for decisions
+/// Where and as whom the terminal asks the issuer host for decisions
 pub struct OnlineAuthorisation {
-    /// pay-server's `POST /authorisations` URL
+    /// The issuer host's authorisation URL
     pub url: String,
-    /// PAY_REGISTER_TOKEN, sent as the bearer token
-    pub register_token: String,
+    /// AUTHORISATION_BEARER_TOKEN, sent as the bearer token
+    pub bearer_token: String,
     /// Installed as the connection's APDU hook, records what the ARQC was computed over
     pub sent_dol: SentDolRecorder,
 }
 
-/// Posts the tap check to pay-server's `POST /authorisations`, any non-2xx status (401 included) is an error
+/// Posts the authorisation request to the issuer host, any non-2xx status (401 included) is an error
 pub fn request_authorisation(
     online: &OnlineAuthorisation,
     request: &AuthorisationRequest,
 ) -> Result<AuthorisationResponse, String> {
     ureq::post(&online.url)
-        .header("Authorization", format!("Bearer {}", online.register_token))
+        .header("Authorization", format!("Bearer {}", online.bearer_token))
         .send_json(request)
         .and_then(|mut response| response.body_mut().read_json::<AuthorisationResponse>())
         .map_err(|err| format!("Online authorisation at {} failed: {}", online.url, err))
 }
 
-/// Online authorisation of the card's ARQC by pay-server at `url`, then issuer authentication on the contact interface
+/// Online authorisation of the card's ARQC by the issuer host, then issuer authentication on the contact interface
 pub fn authorise_online(
     connection: &mut EmvConnection,
     online: &OnlineAuthorisation,
@@ -126,7 +126,7 @@ pub fn authorise_online(
         )
     })?;
     let request = authorisation_request(connection, &sent).map_err(EmvError::Callback)?;
-    // Reason: logged as the exact JSON body so a run can be replayed against pay-server
+    // Logged as the exact JSON body so a run can be replayed against the host
     info!(
         "Online authorisation request: {}",
         serde_json::to_string(&request).map_err(|err| EmvError::Callback(err.to_string()))?
@@ -134,7 +134,7 @@ pub fn authorise_online(
     let response = request_authorisation(online, &request).map_err(EmvError::Callback)?;
     info!("Online authorisation: {:?}", response);
     apply_authorisation(connection, &response).map_err(EmvError::Callback)?;
-    // Reason: a contactless card has left the field after its ARQC (Book C-3 qVSDC), only a contact card can take the ARPC
+    // a contactless card has left the field after its ARQC (Book C-3 qVSDC), only a contact card can take the ARPC
     if !connection.contactless {
         connection.handle_issuer_authentication_data()?;
     }
@@ -150,7 +150,7 @@ mod tests {
 
     const SETTINGS_FILE: &str = "../emvpt/src/config/settings.yaml";
 
-    /// Contact GENERATE AC of the emv-card-simulator card, the same data as pay-server's CONTACT_REQUEST fixture
+    /// Contact GENERATE AC of the emv-card-simulator card
     const CONTACT_TAGS: [(&str, &str); 12] = [
         ("9F02", "000000001000"),
         ("9F03", "000000000000"),
@@ -218,7 +218,7 @@ mod tests {
     fn authorisation_request_takes_terminal_data_as_sent_to_the_card() {
         // Arrange
         let mut connection = connection_after_arqc();
-        // Reason: the kernel sets TVR bits after the card computed its ARQC over the zeros it was sent
+        // the kernel sets TVR bits after the card computed its ARQC over the zeros it was sent
         connection.add_tag("95", hex::decode("8000000001").unwrap());
         let expected = Some("0000000000".to_string());
 
@@ -330,12 +330,12 @@ mod tests {
         let expected = (
             expected_response,
             "POST /authorisations HTTP/1.1\r\n".to_string(),
-            "Bearer test-register-token".to_string(),
+            "Bearer test-bearer-token".to_string(),
             serde_json::to_value(&request).unwrap(),
         );
         let online = OnlineAuthorisation {
             url,
-            register_token: "test-register-token".to_string(),
+            bearer_token: "test-bearer-token".to_string(),
             sent_dol: SentDolRecorder::default(),
         };
 
@@ -344,7 +344,7 @@ mod tests {
 
         // Assert
         let (request_line, authorization, body) = server.join().unwrap();
-        // Reason: compare parsed JSON, ureq's serialisation whitespace isn't part of the contract
+        // compare parsed JSON, ureq's serialisation whitespace isn't part of the contract
         let actual = (
             response,
             request_line,
@@ -364,7 +364,7 @@ mod tests {
             .online_approved_authorisation_response_codes = None;
         let online = OnlineAuthorisation {
             url: "http://127.0.0.1:9/authorisations".to_string(),
-            register_token: "test-register-token".to_string(),
+            bearer_token: "test-bearer-token".to_string(),
             sent_dol: SentDolRecorder::default(),
         };
 
@@ -375,43 +375,5 @@ mod tests {
         assert!(
             matches!(actual, Err(EmvError::Callback(msg)) if msg.contains("online_approved_authorisation_response_codes"))
         );
-    }
-
-    #[test]
-    fn pay_server_settings_send_every_tap_online_without_oda() {
-        // Arrange
-        let expected = (Some(vec!["00".to_string()]), true, false);
-
-        // Act
-        let connection = EmvConnection::new("config/settings_pay_server.yaml").unwrap();
-
-        // Assert
-        let terminal = &connection.settings.terminal;
-        let ttq = &terminal.terminal_transaction_qualifiers;
-        let actual = (
-            terminal
-                .online_approved_authorisation_response_codes
-                .clone(),
-            ttq.online_cryptogram_required,
-            ttq.offline_data_authentication_for_online_authorizations_supported,
-        );
-        assert_eq!(actual, expected);
-    }
-
-    #[test]
-    fn pay_server_settings_are_a_usd_terminal_in_the_us() {
-        // Arrange
-        let expected = (Some("0840"), Some("0840"));
-
-        // Act
-        let connection = EmvConnection::new("config/settings_pay_server.yaml").unwrap();
-
-        // Assert
-        let default_tags = &connection.settings.default_tags;
-        let actual = (
-            default_tags.get("9F1A").map(String::as_str),
-            default_tags.get("5F2A").map(String::as_str),
-        );
-        assert_eq!(actual, expected);
     }
 }

@@ -1,5 +1,5 @@
 # pay-server register: Visa Kernel 3 taps of pay-client's online-only card, every ARQC authorised by pay-server.
-# Run: terminalsimulator --interactive -s config/settings_pay_server.yaml --authorisation-url http://<pay-server>/authorisations
+# Run: AUTHORISATION_BEARER_TOKEN=<PAY_REGISTER_TOKEN> terminalsimulator --interactive -s config/settings_pay_server.yaml --authorisation-url http://<pay-server>/authorisations
 censor_sensitive_fields: false
 configuration_files:
   # Configuration files here have relative path from the caller, not from the settings file
